@@ -2,21 +2,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 
 
-struct bfstate {
-    FILE *in;
-    FILE *out;
-    int buflen;
-    int *buffer;
-    int *ptr;
-};
+#define BUFSIZE 2048
 
 enum bfaction {
     BF_ACTION_NONE,
     BF_ACTION_INPUT,
     BF_ACTION_OUTPUT,
     BF_ACTIONS
+};
+
+struct bfstate {
+    FILE *in;
+    FILE *out;
+    int mem[BUFSIZE];
+    int pos;
 };
 
 struct bfop {
@@ -27,6 +29,14 @@ struct bfop {
     struct bfop *loop;
     struct bfop *next;
 };
+
+
+static int bfstate_init(struct bfstate *state, FILE *in, FILE *out){
+    memset(state, 0, sizeof(*state));
+    state->in = in;
+    state->out = out;
+    return 0;
+}
 
 
 static struct bfop *bfop_next(struct bfop *op){
@@ -167,10 +177,17 @@ err:
 }
 
 
-static int bfstep(struct bfstate *state, struct bfop *op){
+static int bfexec(struct bfstate *state, struct bfop *op){
     while(op){
-        state->ptr += op->mov;
-        *(state->ptr) += op->add;
+        if(op->mov < 0 && op->mov < -state->pos){
+            fprintf(stderr, "Tape head underflow (<0)\n");
+            return 1;
+        }else if(op->mov - BUFSIZE >= state->pos){
+            fprintf(stderr, "Tape head overflow (>=%i)\n", BUFSIZE);
+            return 1;
+        }
+        state->pos += op->mov;
+        state->mem[state->pos] += op->add;
         switch(op->action){
             case BF_ACTION_INPUT:
                 {
@@ -179,16 +196,19 @@ static int bfstep(struct bfstate *state, struct bfop *op){
                         perror("getc");
                         return 1;
                     }
-                    *(state->ptr) = c == EOF? 0: c;
+                    state->mem[state->pos] = c == EOF? 0: c;
                 }
                 break;
             case BF_ACTION_OUTPUT:
-                putc(*(state->ptr), state->out);
+                putc(state->mem[state->pos], state->out);
                 break;
             default: break;
         }
-        if(op->loop && *(state->ptr)){
+        if(op->loop && state->mem[state->pos]){
             op = op->loop;
+        }else if(op->is_tail){
+            if(state->mem[state->pos])op = op->next->loop;
+            else op = op->next->next;
         }else{
             op = op->next;
         }
@@ -197,15 +217,49 @@ static int bfstep(struct bfstate *state, struct bfop *op){
 }
 
 
+static void help(){
+    fprintf(stderr,
+        "Usage: asyncbf FILENAME [OPTIONS...]\n"
+        "Options:\n"
+        "  -h --help   Show this message.\n"
+        "  -D --dump   Dump the parsed program.\n"
+    );
+}
+
+
 int main(int n_args, char **args){
     if(n_args < 2){
-        fprintf(stderr, "First argument must be source filename\n");
+        help();
         return EXIT_FAILURE;
     }
+    bool dump = false;
+    for(int i = 2; i < n_args; i++){
+        char *arg = args[i];
+        if(!strcmp(arg, "-h") || !strcmp(arg, "--help")){
+            help();
+        }else if(!strcmp(arg, "-D") || !strcmp(arg, "--dump")){
+            dump = true;
+        }
+    }
+
     const char *filename = args[1];
     FILE *file = fopen(filename, "r");
+    if(!file){
+        fprintf(stderr, "Couldn't open file: %s\n", filename);
+        perror("fopen");
+        return EXIT_FAILURE;
+    }
+
     struct bfop *op = bfparse(file, NULL);
     if(!op)return EXIT_FAILURE;
-    bfop_dump(op, stderr);
-    return EXIT_SUCCESS;
+
+    if(dump){
+        bfop_dump(op, stderr);
+        return EXIT_SUCCESS;
+    }else{
+        struct bfstate state;
+        if(bfstate_init(&state, stdin, stdout))return EXIT_FAILURE;
+        if(bfexec(&state, op))return EXIT_FAILURE;
+        return EXIT_SUCCESS;
+    }
 }
