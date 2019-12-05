@@ -1,0 +1,8 @@
+    ./compile && ./bf examples/bsort.b  -v
+
+...that's hanging at the start, and the row/col/pos don't look right
+
+
+    ./compile && ./bf examples/hello.b -v -D
+
+...and that's showing parser->pos going up AND down...

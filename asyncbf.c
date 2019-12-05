@@ -7,6 +7,7 @@
 
 
 #define BUFSIZE 2048
+#define SOURCEDUMP_MSG "[row=%i col=%i pos=%i]"
 
 enum bfaction {
     BF_ACTION_NONE,
@@ -21,6 +22,10 @@ struct bfparser {
     int row;
     int col;
     int pos;
+    int nextrow;
+    int nextcol;
+    int nextpos;
+    bool verbose;
 };
 
 struct bfstate {
@@ -28,6 +33,7 @@ struct bfstate {
     FILE *out;
     int mem[BUFSIZE];
     int pos;
+    int maxpos;
     bool verbose;
 };
 
@@ -46,11 +52,32 @@ struct bfop {
 };
 
 
+static void fprint_char(FILE *file, char c){
+    if(isgraph(c)){
+        fprintf(stderr, "'%c'", c);
+    }else{
+        fprintf(stderr, "%i", c);
+    }
+}
+
+
 static int bfstate_init(struct bfstate *state, FILE *in, FILE *out){
     memset(state, 0, sizeof(*state));
     state->in = in;
     state->out = out;
     return 0;
+}
+
+
+static void bfstate_dump(struct bfstate *state, FILE *file){
+    for(int i = 0; i < state->maxpos+1; i++){
+        if(i == state->pos){
+            fprintf(file, "|{%i}", state->mem[i]);
+        }else{
+            fprintf(file, "|%i", state->mem[i]);
+        }
+    }
+    fputs("|\n", file);
 }
 
 
@@ -88,16 +115,30 @@ static void fprint_tabs(FILE *file, int depth){
 }
 
 
+static void parser_sourcedump(struct bfparser *parser, FILE *file){
+    fprintf(file, SOURCEDUMP_MSG,
+        parser->row+1, parser->col+1, parser->pos+1);
+}
+
+
 static void bfop_sourcedump(struct bfop *op, FILE *file){
-    fprintf(file, "[row=%i col=%i pos=%i]",
+    fprintf(file, SOURCEDUMP_MSG,
         op->row+1, op->col+1, op->pos+1);
 }
 
 
 static void bfop_dump(struct bfop *op, FILE *file){
     bfop_sourcedump(op, file);
-    fprintf(file, ": mov=%i add=%i action=%i loop=%c is_tail=%i\n",
-        op->mov, op->add, op->action, op->loop? 'y': 'n', op->is_tail);
+    if(op->mov > 0)fprintf(file, " >%i", abs(op->mov));
+    if(op->mov < 0)fprintf(file, " <%i", abs(op->mov));
+    if(op->add > 0)fprintf(file, " +%i", abs(op->add));
+    if(op->add < 0)fprintf(file, " -%i", abs(op->add));
+    if(op->action == BF_ACTION_INPUT)fputs(" ,", file);
+    if(op->action == BF_ACTION_OUTPUT)fputs(" .", file);
+    if(op->loop)fputs(" [", file);
+    if(op->is_tail)fputs(" ]", file);
+    else if(op->next)fputs(" *", file);
+    putc('\n', file);
 }
 
 
@@ -124,23 +165,35 @@ static struct bfop *bfop_clone(struct bfop *op){
 
 static char bfparser_getc(struct bfparser *parser){
     char c = getc(parser->file);
-    parser->pos++;
+
+    parser->row = parser->nextrow;
+    parser->col = parser->nextcol;
+    parser->pos = parser->nextpos;
+
+    parser->nextpos++;
     if(c == '\n'){
-        parser->row++;
-        parser->col = 0;
+        parser->nextrow++;
+        parser->nextcol = 0;
     }else{
-        parser->col++;
+        parser->nextcol++;
     }
+
     return c;
 }
 
-static struct bfop *_bfparse(struct bfparser *parser, struct bfop *parent){
-    #define SET_DEBUG_INFO() { \
+static struct bfop *_bfparse(struct bfparser *parser, struct bfop *parent, int depth){
+    #define SET_DEBUG_INFO() if(!op_has_debug_info){ \
         op.row = parser->row; \
         op.col = parser->col; \
         op.pos = parser->pos; \
+        op_has_debug_info = true; \
     }
     #define CLONE_MINIMAL() { \
+        if(parser->verbose){ \
+            fprint_tabs(stderr, depth); \
+            fprintf(stderr, "Cloning: "); \
+            bfop_dump(&op, stderr); \
+        } \
         last = bfop_clone(&op); \
         if(!last)goto err; \
         *next = last; \
@@ -149,44 +202,60 @@ static struct bfop *_bfparse(struct bfparser *parser, struct bfop *parent){
         CLONE_MINIMAL() \
         next = &last->next; \
         op = op_template; \
-        SET_DEBUG_INFO() \
+        op_has_debug_info = false; \
+    }
+    #define CLONE_PARENT() { \
+        /* Bit of a hack: we set op's loop to itself, just so that */ \
+        /* bfop_dump will show it as having a loop. */ \
+        /* ...except we decided not to, because then if we happen */ \
+        /* to try and iterate over it, it'll be innnfinite. */ \
+        /* op.loop = &op; */ \
+        CLONE() \
     }
     struct bfop op_template; /* copied when building a new one */
     struct bfop op; /* building this one */
+    bool op_has_debug_info = false; /* whether we should set row/col/pos */
     struct bfop *first = NULL; /* will return this one */
     struct bfop *last = NULL; /* end of the chain starting at first */
     struct bfop **next = &first; /* where next in chain will go */
     memset(&op_template, 0, sizeof(op_template));
     op = op_template;
-    for(char c; (c = bfparser_getc(parser)) != EOF && c != ']';){
+    for(char c; (c = bfparser_getc(parser)) != EOF;){
+        if(parser->verbose && isgraph(c)){
+            fprint_tabs(stderr, depth);
+            parser_sourcedump(parser, stderr);
+            fputs(" Got: ", stderr);
+            fprint_char(stderr, c);
+            putc('\n', stderr);
+        }
+        if(c == ']')break;
         switch(c){
             case '<':
             case '>':
                 if(op.add || op.action)CLONE()
-                else if(!op.pos)SET_DEBUG_INFO()
+                SET_DEBUG_INFO()
                 if(c == '<')op.mov--;
                 else op.mov++;
                 break;
             case '-':
             case '+':
                 if(op.action)CLONE()
-                else if(!op.pos)SET_DEBUG_INFO()
+                SET_DEBUG_INFO()
                 if(c == '-')op.add--;
                 else op.add++;
                 break;
             case ',':
             case '.':
                 if(op.action)CLONE()
-                else if(!op.pos)SET_DEBUG_INFO()
+                SET_DEBUG_INFO()
                 op.action = c == ','? BF_ACTION_INPUT: BF_ACTION_OUTPUT;
                 break;
             case '[':
                 {
-                    if(!op.pos)SET_DEBUG_INFO()
-                    CLONE()
-                    struct bfop *loop = _bfparse(parser, last);
+                    SET_DEBUG_INFO()
+                    CLONE_PARENT()
+                    struct bfop *loop = _bfparse(parser, last, depth+1);
                     if(!loop)goto err;
-                    last->loop = loop;
                 }
                 break;
             default: break;
@@ -202,12 +271,13 @@ static struct bfop *_bfparse(struct bfparser *parser, struct bfop *parent){
         This doesn't just double as a "secret error return value", it
         also means caller can eval us and get noop behaviour instead
         of NULL deref... */
-        if(!op.pos)SET_DEBUG_INFO()
+        SET_DEBUG_INFO()
         CLONE_MINIMAL()
     }
     if(parent){
         last->is_tail = 1;
         last->next = parent;
+        parent->loop = first;
     }
     return first;
 err:
@@ -216,22 +286,23 @@ err:
 }
 
 
-static struct bfop *bfparse(const char *filename, FILE *file){
+static struct bfop *bfparse(const char *filename, FILE *file, bool verbose){
     struct bfparser parser;
     memset(&parser, 0, sizeof(parser));
     parser.filename = filename;
     parser.file = file;
-    return _bfparse(&parser, NULL);
+    parser.verbose = verbose;
+    return _bfparse(&parser, NULL, 0);
 }
 
 
-static int bfexec(struct bfstate *state, struct bfop *op){
+static int _bfexec(struct bfstate *state, struct bfop *op){
     int depth = 0;
     while(op){
         if(state->verbose){
             fprint_tabs(stderr, depth);
-            fprintf(stderr, "pos=%i val=%i ",
-                state->pos, state->mem[state->pos]);
+            bfstate_dump(state, stderr);
+            fprint_tabs(stderr, depth);
             bfop_dump(op, stderr);
         }
         if(op->mov < 0 && op->mov < -state->pos){
@@ -242,6 +313,7 @@ static int bfexec(struct bfstate *state, struct bfop *op){
             return 1;
         }
         state->pos += op->mov;
+        if(state->pos > state->maxpos)state->maxpos = state->pos;
         state->mem[state->pos] += op->add;
         switch(op->action){
             case BF_ACTION_INPUT:
@@ -258,13 +330,10 @@ static int bfexec(struct bfstate *state, struct bfop *op){
                 if(state->verbose){
                     fprint_tabs(stderr, depth);
                     bfop_sourcedump(op, stderr);
-                    fprintf(stderr, ": output -> ");
+                    fprintf(stderr, " output -> ");
                     char out_c = state->mem[state->pos];
-                    if(isgraph(out_c)){
-                        fprintf(stderr, "'%c'\n", out_c);
-                    }else{
-                        fprintf(stderr, "%i\n", out_c);
-                    }
+                    fprint_char(stderr, out_c);
+                    putc('\n', stderr);
                 }else{
                     putc(state->mem[state->pos], state->out);
                 }
@@ -286,6 +355,14 @@ static int bfexec(struct bfstate *state, struct bfop *op){
         }
     }
     return 0;
+}
+
+
+static int bfexec(struct bfop *op, FILE *in, FILE *out, bool verbose){
+    struct bfstate state;
+    if(bfstate_init(&state, in, out))return 1;
+    state.verbose = verbose;
+    return _bfexec(&state, op);
 }
 
 
@@ -327,17 +404,14 @@ int main(int n_args, char **args){
         return EXIT_FAILURE;
     }
 
-    struct bfop *op = bfparse(filename, file);
+    struct bfop *op = bfparse(filename, file, dump && verbose);
     if(!op)return EXIT_FAILURE;
 
     if(dump){
         bfop_dumpall(op, stderr);
         return EXIT_SUCCESS;
     }else{
-        struct bfstate state;
-        if(bfstate_init(&state, stdin, stdout))return EXIT_FAILURE;
-        state.verbose = verbose;
-        if(bfexec(&state, op))return EXIT_FAILURE;
+        if(bfexec(op, stdin, stdout, verbose))return EXIT_FAILURE;
         return EXIT_SUCCESS;
     }
 }
