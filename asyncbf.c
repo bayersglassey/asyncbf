@@ -81,23 +81,24 @@ static void bfstate_dump(struct bfstate *state, FILE *file){
 }
 
 
-static struct bfop *bfop_next(struct bfop *op){
-    if(op->loop)return op->loop;
-    if(op->is_tail)return op->next->next;
-    return op->next;
-}
-
-
 static struct bfop *bfop_nextdepth(struct bfop *op, int *depth){
     if(op->loop){
-        (*depth)++;
+        if(depth)(*depth)++;
         return op->loop;
     }else if(op->is_tail){
-        (*depth)--;
-        return op->next->next;
+        while(op->is_tail){
+            if(depth)(*depth)--;
+            op = op->next;
+        }
+        return op->next;
     }else{
         return op->next;
     }
+}
+
+
+static struct bfop *bfop_next(struct bfop *op){
+    return bfop_nextdepth(op, NULL);
 }
 
 
@@ -292,7 +293,11 @@ static struct bfop *bfparse(const char *filename, FILE *file, bool verbose){
     parser.filename = filename;
     parser.file = file;
     parser.verbose = verbose;
-    return _bfparse(&parser, NULL, 0);
+    struct bfop *op = _bfparse(&parser, NULL, 0);
+    if(parser.verbose){
+        fprintf(stderr, "Parsed!\n");
+    }
+    return op;
 }
 
 
