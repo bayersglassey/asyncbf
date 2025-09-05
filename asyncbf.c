@@ -9,6 +9,8 @@
 #define BUFSIZE 2048
 #define SOURCEDUMP_MSG "[row=%i col=%i pos=%i]"
 
+typedef unsigned char cell;
+
 enum bfaction {
     BF_ACTION_NONE,
     BF_ACTION_INPUT,
@@ -31,7 +33,7 @@ struct bfparser {
 struct bfstate {
     FILE *in;
     FILE *out;
-    int mem[BUFSIZE];
+    cell mem[BUFSIZE];
     int pos;
     int maxpos;
     bool verbose;
